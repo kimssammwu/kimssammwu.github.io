@@ -1,0 +1,121 @@
+name: SEO and sitemap checks
+
+on:
+  push:
+    branches: ["fix/seo-indexing-checks"]
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Deploy Jekyll site to Pages"]
+    types: [completed]
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-check:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with the Pages Jekyll action
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./
+          destination: ./_site
+      - name: Validate generated sitemap, robots.txt and homepage
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlsplit, unquote
+          import xml.etree.ElementTree as ET
+
+          root = Path('_site')
+          origin = 'https://kimssammwu.github.io'
+          ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+          sitemap = ET.parse(root / 'sitemap.xml').getroot()
+          assert sitemap.tag == '{' + ns['s'] + '}urlset', sitemap.tag
+          urls = [n.text for n in sitemap.findall('s:url/s:loc', ns)]
+          assert urls and origin + '/' in urls, urls
+          assert len(urls) == len(set(urls)), 'Duplicate URLs'
+          robots = (root / 'robots.txt').read_text()
+          assert 'Sitemap: ' + origin + '/sitemap.xml' in robots, robots
+          for url in urls:
+              parsed = urlsplit(url)
+              assert parsed.scheme == 'https' and parsed.netloc == 'kimssammwu.github.io', url
+              assert not parsed.query and not parsed.fragment, url
+              path = root / unquote(parsed.path).lstrip('/')
+              assert path.is_file() or (path / 'index.html').is_file(), url
+              print('Generated:', url)
+          print('Validated', len(urls), 'sitemap URLs')
+          PY
+
+  live-check:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the published site from a GitHub-hosted runner
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit
+          from urllib.request import Request, urlopen
+          import time
+          import xml.etree.ElementTree as ET
+
+          origin = 'https://kimssammwu.github.io'
+          ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+
+          def fetch(url):
+              for attempt in range(3):
+                  try:
+                      with urlopen(Request(url, headers={'User-Agent': 'SEO deployment health check'}), timeout=15) as r:
+                          body = r.read()
+                          print(r.status, r.headers.get('Content-Type'), r.geturl(), flush=True)
+                          assert r.status == 200 and r.geturl() == url, 'Unexpected status or redirect: ' + url
+                          return body, r.headers
+                  except OSError as error:
+                      print(f'{url}: {error}', flush=True)
+                      if attempt == 2:
+                          raise
+                      time.sleep(5)
+
+          class Head(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.canonicals = []
+                  self.robots = []
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == 'link' and 'canonical' in attrs.get('rel', '').lower().split():
+                      self.canonicals.append(attrs.get('href'))
+                  if tag == 'meta' and attrs.get('name', '').lower() in ('robots', 'googlebot'):
+                      self.robots.append(attrs.get('content', '').lower())
+
+          robots, _ = fetch(origin + '/robots.txt')
+          assert 'Sitemap: ' + origin + '/sitemap.xml' in robots.decode(), 'Missing sitemap declaration'
+          print(robots.decode(), flush=True)
+          xml, headers = fetch(origin + '/sitemap.xml')
+          assert 'xml' in headers.get('Content-Type', '').lower(), headers.get('Content-Type')
+          sitemap = ET.fromstring(xml)
+          assert sitemap.tag == '{' + ns['s'] + '}urlset', sitemap.tag
+          urls = [n.text for n in sitemap.findall('s:url/s:loc', ns)]
+          assert urls and origin + '/' in urls, urls
+          assert len(urls) == len(set(urls)), 'Duplicate URLs'
+          for url in urls:
+              parsed = urlsplit(url)
+              assert parsed.scheme == 'https' and parsed.netloc == 'kimssammwu.github.io', url
+              assert not parsed.query and not parsed.fragment, url
+              body, headers = fetch(url)
+              assert 'text/html' in headers.get('Content-Type', '').lower(), url
+              head = Head()
+              head.feed(body.decode('utf-8'))
+              assert head.canonicals == [url], (url, head.canonicals)
+              directives = head.robots + headers.get_all('X-Robots-Tag', [])
+              for value in directives:
+                  tokens = value.lower().replace(':', ' ').replace(',', ' ').split()
+                  assert 'noindex' not in tokens and 'none' not in tokens, (url, value)
+              print('Indexable HTML:', url, flush=True)
+          print('Validated', len(urls), 'live sitemap URLs', flush=True)
+          PY
